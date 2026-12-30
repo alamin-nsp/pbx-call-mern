@@ -24,6 +24,7 @@ import {
   topBranch,
   txKey,
 } from './sip.util.js';
+import { IncomingCall, IncomingHandler } from './incoming-call.js';
 
 export type SipCallStatus =
   | 'DIALING'
@@ -47,6 +48,13 @@ export interface MakeCallOptions {
   audio: { alaw: Buffer; ulaw: Buffer };
   ringSeconds: number;
   onStatus: (status: SipCallStatus, reason?: string) => void;
+  codec?: number;
+  onMedia?: (media: CallMedia) => void;
+}
+
+export interface CallMedia {
+  send: (packet: Buffer) => void;
+  onRtp: (cb: (packet: Buffer) => void) => void;
 }
 
 interface Tx {
@@ -84,6 +92,8 @@ interface ActiveCall {
   ringTimer?: NodeJS.Timeout;
   cancelTimer?: NodeJS.Timeout;
   rtpTimer?: NodeJS.Timeout;
+  codec?: number;
+  onMedia?: (media: CallMedia) => void;
 }
 
 const ALLOW = 'INVITE, ACK, CANCEL, BYE, OPTIONS, NOTIFY, INFO';
@@ -111,6 +121,13 @@ export class SipService implements OnModuleInit, OnModuleDestroy {
 
   private readonly txs = new Map<string, Tx>();
   private readonly calls = new Map<string, ActiveCall>();
+  private readonly incoming = new Map<string, IncomingCall>();
+  private readonly pending = new Set<string>();
+  private incomingHandler?: IncomingHandler;
+
+  setIncomingHandler(handler: IncomingHandler) {
+    this.incomingHandler = handler;
+  }
 
   constructor(private readonly config: ConfigService) {}
 
@@ -182,6 +199,8 @@ export class SipService implements OnModuleInit, OnModuleDestroy {
   }
 
   async disconnect(): Promise<void> {
+    for (const c of [...this.incoming.values()]) c.hangup();
+
     clearTimeout(this.regTimer);
 
     if (this.calls.size) {
@@ -224,6 +243,8 @@ export class SipService implements OnModuleInit, OnModuleDestroy {
       stopRtp: false,
       audio: opts.audio,
       onStatus: opts.onStatus,
+      codec: opts.codec,
+      onMedia: opts.onMedia,
     };
 
     this.calls.set(sipCallId, call);
@@ -394,9 +415,9 @@ export class SipService implements OnModuleInit, OnModuleDestroy {
       's=Call',
       `c=IN IP4 ${this.localIp}`,
       't=0 0',
-      `m=audio ${call.rtpPort} RTP/AVP 8 0`,
-      'a=rtpmap:8 PCMA/8000',
-      'a=rtpmap:0 PCMU/8000',
+      `m=audio ${call.rtpPort} RTP/AVP ${call.codec ?? '8 0'}`,
+      ...(call.codec !== 0 ? ['a=rtpmap:8 PCMA/8000'] : []),
+      ...(call.codec !== 8 ? ['a=rtpmap:0 PCMU/8000'] : []),
       'a=ptime:20',
       'a=sendrecv',
       '',
@@ -452,7 +473,9 @@ export class SipService implements OnModuleInit, OnModuleDestroy {
     if (call.endAs) return this.sendBye(call, call.endAs);
 
     const sdp = parseSdp(res.body);
-    const pt = sdp?.payloads.find((p) => p === 8 || p === 0);
+    const pt = sdp?.payloads.find((p) =>
+      call.codec === undefined ? p === 8 || p === 0 : p === call.codec,
+    );
     if (!sdp || pt === undefined) {
       return this.sendBye(call, {
         status: 'FAILED',
@@ -464,6 +487,16 @@ export class SipService implements OnModuleInit, OnModuleDestroy {
     call.state = 'ANSWERED';
     call.remoteRtp = { ip: sdp.ip, port: sdp.port };
     call.onStatus('ANSWERED');
+
+    if (call.onMedia) {
+      call.onMedia({
+        send: (packet) => {
+          if (!call.ended) call.rtpSock.send(packet, sdp.port, sdp.ip);
+        },
+        onRtp: (cb) => call.rtpSock.on('message', cb),
+      });
+      return;
+    }
 
     const data = pt === 8 ? call.audio.alaw : call.audio.ulaw;
     const silence = pt === 8 ? 0xd5 : 0xff;
@@ -744,9 +777,57 @@ export class SipService implements OnModuleInit, OnModuleDestroy {
     else if (code >= 200) this.sendAck2xx(call);
   }
 
+  //   for incomeing call
+  private async onIncomingInvite(req: SipMessage, rinfo: dgram.RemoteInfo) {
+    const id = header(req, 'call-id') ?? '';
+    const existing = this.incoming.get(id);
+    if (existing) return existing.reinvite(req, rinfo);
+    if (this.pending.has(id)) return;
+
+    // শুধু PBX থেকে আসা কল নেওয়া হবে
+    if (
+      rinfo.address !== this.cfg?.server ||
+      !this.incomingHandler?.canAccept()
+    ) {
+      return this.reply(req, rinfo, 486, 'Busy Here');
+    }
+    const sdp = parseSdp(req.body);
+    const pt = sdp?.payloads.find((p) => p === 8 || p === 0);
+    if (!sdp || pt === undefined) {
+      return this.reply(req, rinfo, 488, 'Not Acceptable Here');
+    }
+
+    this.pending.add(id);
+    try {
+      const rtp = await this.openRtpSocket();
+      const call = new IncomingCall(
+        req,
+        rinfo,
+        { ip: sdp.ip, port: sdp.port },
+        pt,
+        rtp,
+        {
+          localIp: this.localIp,
+          localPort: this.localPort,
+          extension: this.cfg.extension,
+          send: (buf, port, host) => this.sock?.send(buf, port, host),
+          onClosed: () => this.incoming.delete(id),
+        },
+      );
+      this.incoming.set(id, call);
+      this.incomingHandler.handle(call);
+    } catch (e) {
+      this.logger.error(`Incoming call failed: ${(e as Error).message}`);
+      this.reply(req, rinfo, 500, 'Server Error');
+    } finally {
+      this.pending.delete(id);
+    }
+  }
+
   private onRequest(req: SipMessage, rinfo: dgram.RemoteInfo) {
     switch (req.method) {
       case 'ACK':
+        this.incoming.get(header(req, 'call-id') ?? '')?.ack();
         return;
       case 'OPTIONS':
       case 'NOTIFY':
@@ -754,12 +835,16 @@ export class SipService implements OnModuleInit, OnModuleDestroy {
         return this.reply(req, rinfo, 200, 'OK', [['Allow', ALLOW]]);
       case 'BYE': {
         this.reply(req, rinfo, 200, 'OK');
-        const call = this.calls.get(header(req, 'call-id') ?? '');
+        const id = header(req, 'call-id') ?? '';
+        this.incoming.get(id)?.close();
+        const call = this.calls.get(id);
         if (call) this.onRemoteBye(call);
         return;
       }
+
       case 'INVITE':
-        return this.reply(req, rinfo, 486, 'Busy Here'); // ইনকামিং কল নেই
+        void this.onIncomingInvite(req, rinfo);
+        return; // ইনকামিং কল
       case 'CANCEL':
         return this.reply(req, rinfo, 481, 'Call/Transaction Does Not Exist');
       default:
